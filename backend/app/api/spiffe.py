@@ -2,9 +2,8 @@
 
 Agents register in the SPIFFE trust domain and receive SVIDs (x.509 / JWT-SVID).
 """
-
-import uuid
 from datetime import datetime, timedelta, timezone
+import uuid
 
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -20,7 +19,7 @@ from app.core.security import get_current_user, verify_password_async, hash_pass
 from app.core.rebac import REBACEngine, write_audit
 from app.database import get_db
 from app.models.user import User
-from app.models.governance import AgentCapability, AgentIdentity, TrustDomain
+from app.models.governance import AgentIdentity, TrustDomain
 
 
 router = APIRouter(prefix="/spiffe", tags=["governance"])
@@ -152,49 +151,6 @@ async def register_spiffe(
     }
 
 
-async def _auto_register_capabilities(db: AsyncSession, agent_id: str) -> list[dict]:
-    """Auto-create AgentCapability entries from Agent's bound tools (AgentTool -> Tool).
-
-    Called when an agent identity is approved. This bridges the gap between:
-      - AgentTool (runtime MCP binding — auto-created at agent creation)
-      - AgentCapability (REBAC Factor 1 white-list — must be explicitly declared)
-
-    Without this, an approved agent would have zero AgentCapability entries,
-    causing REBAC Factor 1 to reject all tool calls.
-    """
-    from app.models.tool import AgentTool, Tool
-
-    tool_result = await db.execute(
-        select(Tool.name, Tool.display_name)
-        .join(AgentTool, AgentTool.tool_id == Tool.id)
-        .where(AgentTool.agent_id == uuid.UUID(agent_id), AgentTool.enabled == True)
-    )
-    tools = tool_result.all()
-
-    registered = []
-    for tool_name, tool_display in tools:
-        existing = await db.execute(
-            select(AgentCapability).where(
-                AgentCapability.agent_id == agent_id,
-                AgentCapability.tool_name == tool_name,
-            )
-        )
-        if existing.scalar_one_or_none():
-            continue
-        cap = AgentCapability(
-            id=f"CAP-{uuid.uuid4().hex[:8]}",
-            agent_id=agent_id,
-            tool_name=tool_name,
-            description=tool_display or "",
-        )
-        db.add(cap)
-        registered.append({"tool_name": tool_name, "display_name": tool_display})
-
-    if registered:
-        await db.flush()
-    return registered
-
-
 @router.post("/approve/{agent_identity_id}")
 async def approve_spiffe(
     agent_identity_id: str,
@@ -203,10 +159,9 @@ async def approve_spiffe(
 ):
     """Admin: approve an agent SPIFFE identity.
 
-    On approval, AgentCapability entries are auto-created from the agent's
-    bound tools (AgentTool -> Tool) so that REBAC Factor 1 (capability
-    check) will not block all tool calls immediately after approval.
-    Administrators can still fine-tune capabilities via the GovernanceDashboard.
+    After approval, the agent can request SVID tokens. Tool capabilities are
+    managed through ToolsManager — no separate registration is needed because
+    REBAC now directly reads AgentTool.enabled.
     """
     rebac = REBACEngine(db)
     if not await rebac.is_admin(str(current_user.id)):
@@ -220,8 +175,6 @@ async def approve_spiffe(
 
     identity.status = "active"
     identity.last_verified_at = datetime.now(timezone.utc)
-
-    auto_caps = await _auto_register_capabilities(db, identity.agent_id)
 
     await db.commit()
 
@@ -241,7 +194,6 @@ async def approve_spiffe(
     return {
         "status": "active",
         "spiffe_id": identity.spiffe_id,
-        "auto_capabilities": auto_caps,
     }
 
 

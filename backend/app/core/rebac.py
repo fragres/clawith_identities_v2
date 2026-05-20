@@ -1,12 +1,18 @@
-"""REBAC Five-Factor Decision Engine.
+"""REBAC Three-Layer Decision Engine.
 
-Replaces RBAC permission checks while preserving AgentPermission compatibility.
-Five-factor model:
-  1. agent → has_capability → tool     (AgentCapability table)
-  2. user → has_permission → tool     (User.permissions field)
-  3. policy → allow/deny → tool       (REBACPolicy table)
-  4. user → owns → agent              (Agent.creator_id)
-  5. agent → status → active          (AgentIdentity.status)
+Three-layer model (User → Agent → Tool → Policy):
+  Layer 1 (REBAC 1/5):  user → has_access → agent       (AgentPermission table)
+  Layer 2 (REBAC 2/5):  agent → has_enabled_tool → tool (AgentTool table)
+  Layer 3 (REBAC 3/5):  policy → allow/deny → tool      (REBACPolicy table)
+  Guard 1 (REBAC 4/5):  user → owns → agent              (Agent.creator_id, management-only)
+  Guard 2 (REBAC 5/5):  agent → status → active           (AgentIdentity)
+
+Ownership (Guard 1) is operation-specific:
+  - Tool execution: not checked  (ownership does not grant tool access)
+  - Management operations (delete agent, update config): mandatory ownership check
+
+Note: AgentCapability table is maintained by capability_sync.py as a read cache of
+enabled AgentTool entries. The REBAC engine queries AgentTool directly for truth.
 """
 
 import uuid
@@ -16,7 +22,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.agent import Agent, AgentPermission
 from app.models.user import User
 from app.models.governance import (
-    AgentCapability,
     REBACPolicy,
     AgentIdentity,
     GovernanceAuditLog,
@@ -32,24 +37,59 @@ class REBACEngine:
     # ─── 1st Factor: Agent capability ──────────────────────────────────────
 
     async def check_capability(self, agent_id: str, tool: str) -> bool:
-        """REBAC 1/5: Does the agent declare this tool capability?"""
+        """REBAC 1/5: Does the agent have this tool enabled?
+
+        Checks AgentTool: is there an enabled assignment of this tool to this agent?
+        This is the single source of truth — no need for a separate AgentCapability table.
+        """
+        from app.models.tool import Tool, AgentTool
+
+        # Join AgentTool → Tool to find the tool by name, then check if it's enabled
         result = await self.db.execute(
-            select(AgentCapability).where(
-                AgentCapability.agent_id == agent_id,
-                AgentCapability.tool_name == tool,
+            select(AgentTool).where(
+                AgentTool.agent_id == uuid.UUID(agent_id),
+                AgentTool.enabled == True,
             )
         )
-        return result.scalar_one_or_none() is not None
+        at_records = result.scalars().all()
+        if not at_records:
+            return False
+
+        # Check if any of the enabled assignments match the requested tool name
+        tool_ids = [at.tool_id for at in at_records]
+        tool_result = await self.db.execute(
+            select(Tool.name).where(Tool.id.in_(tool_ids), Tool.name == tool)
+        )
+        return tool_result.scalar_one_or_none() is not None
 
     # ─── 2nd Factor: User permission ──────────────────────────────────────
 
-    async def check_user_permission(self, user_id: str, tool: str) -> bool:
-        """REBAC 2/5: Does the user have this tool permission?"""
-        result = await self.db.execute(select(User).where(User.id == uuid.UUID(user_id)))
-        user = result.scalar_one_or_none()
-        if not user:
-            return False
-        return tool in user.permissions_list
+    async def check_user_permission(self, user_id: str, agent_id: str, tool: str) -> bool:
+        """REBAC 2/5: Does the user have access to this agent?
+
+        Checks AgentPermission table: does this user have use/manage/edit access to this agent?
+        The actual tool check is done by Layer 1 (AgentCapability).
+        Returns True if user has any permission level on the agent.
+        """
+        perm_result = await self.db.execute(
+            select(AgentPermission).where(
+                AgentPermission.agent_id == uuid.UUID(agent_id),
+                AgentPermission.scope_type == "user",
+                AgentPermission.scope_id == uuid.UUID(user_id),
+            )
+        )
+        perm = perm_result.scalar_one_or_none()
+        if perm and perm.access_level in ("use", "manage", "edit"):
+            return True
+
+        fallback_agent_result = await self.db.execute(
+            select(Agent).where(Agent.id == uuid.UUID(agent_id))
+        )
+        agent = fallback_agent_result.scalar_one_or_none()
+        if agent and getattr(agent, "creator_id", None) and str(agent.creator_id) == user_id:
+            return True
+
+        return False
 
     # ─── 3rd Factor: Policy ──────────────────────────────────────────────
 
@@ -76,21 +116,16 @@ class REBACEngine:
     # ─── 4th Factor: Ownership ─────────────────────────────────────────────
 
     async def check_ownership(self, user_id: str, agent_id: str) -> bool:
-        """REBAC 4/5: Does the user own this agent?"""
+        """REBAC 4/5: Is the user the owner of this agent?
+
+        Strictly checks Agent.creator_id — AgentPermission is NOT ownership.
+        Ownership is required only for management operations (delete, update config).
+        """
         result = await self.db.execute(select(Agent).where(Agent.id == uuid.UUID(agent_id)))
         agent = result.scalar_one_or_none()
         if not agent:
             return False
-        if getattr(agent, "creator_id", None) and str(agent.creator_id) == user_id:
-            return True
-        perm_result = await self.db.execute(
-            select(AgentPermission).where(
-                AgentPermission.agent_id == agent.id,
-                AgentPermission.scope_type == "user",
-                AgentPermission.scope_id == uuid.UUID(user_id),
-            )
-        )
-        return perm_result.scalar_one_or_none() is not None
+        return getattr(agent, "creator_id", None) is not None and str(agent.creator_id) == user_id
 
     # ─── 5th Factor: Agent status ────────────────────────────────────────
 
@@ -116,29 +151,55 @@ class REBACEngine:
         user_id: str,
         tool: str,
         tenant_id: str | None = None,
+        operation_type: str = "tool",
     ) -> dict:
-        """Run all five REBAC checks and return the decision."""
+        """Run all five REBAC checks and return the decision.
+
+        Three-layer model:
+          Layer 1: User → Agent access        (AgentPermission)
+          Layer 2: Agent → enabled tool      (AgentTool)
+          Layer 3: Global policy              (REBACPolicy)
+          Guard 1: Ownership                  (Agent.creator_id, management-only)
+          Guard 2: Agent active               (AgentIdentity)
+
+        Args:
+            operation_type: "tool" (default) — tool execution, ownership not required
+                           "manage"          — agent management, ownership required
+        """
+        perm = await self.check_user_permission(user_id, agent_id, tool)
         cap = await self.check_capability(agent_id, tool)
-        perm = await self.check_user_permission(user_id, tool)
         policy_ok, policy_reason = await self.check_policy(tool, tenant_id)
         owns = await self.check_ownership(user_id, agent_id)
         active = await self.check_agent_active(agent_id)
 
-        allowed = cap and perm and policy_ok and owns and active
+        # Guard 1 (ownership) is required only for management operations.
+        # Tool execution does not require ownership — AgentPermission is sufficient.
+        if operation_type == "manage":
+            owns_guard = owns
+        else:
+            owns_guard = True  # tool calls skip ownership check
+
+        allowed = cap and perm and policy_ok and owns_guard and active
+
+        if operation_type == "manage":
+            owns_check = f"[Guard 1] 所有权: {'✅' if owns else '❌'} user={user_id} owns agent={agent_id}"
+        else:
+            owns_check = f"[Guard 1] 所有权: ⏭️ 跳过 (工具调用不校验所有权)"
 
         checks = [
-            f"[REBAC 1/5] Agent能力: {'✅' if cap else '❌'} {tool}",
-            f"[REBAC 2/5] 用户权限: {'✅' if perm else '❌'} {tool}",
-            f"[REBAC 3/5] 策略检查: {'✅' if policy_ok else '❌'} {policy_reason}",
-            f"[REBAC 4/5] 所有权验证: {'✅' if owns else '❌'} user={user_id} owns agent={agent_id}",
-            f"[REBAC 5/5] Agent状态: {'✅' if active else '❌'} agent={agent_id}",
+            f"[Layer 1] 用户-Agent授权: {'✅' if perm else '❌'} user={user_id} → agent={agent_id}",
+            f"[Layer 2] Agent工具能力: {'✅' if cap else '❌'} agent={agent_id} has {tool}",
+            f"[Layer 3] 全局策略: {'✅' if policy_ok else '❌'} {policy_reason}",
+            owns_check,
+            f"[Guard 2] Agent状态: {'✅' if active else '❌'} agent={agent_id} active",
         ]
 
         return {
             "allowed": allowed,
             "checks": checks,
             "decision_reason": " | ".join(checks),
-            "model": "REBAC 5-factor relation engine",
+            "model": "REBAC Three-Layer engine",
+            "operation_type": operation_type,
             "requested_tool": tool,
             "agent_id": agent_id,
             "user_id": user_id,
@@ -149,17 +210,28 @@ class REBACEngine:
     async def compute_scopes(
         self, agent_id: str, user_id: str, tenant_id: str | None = None
     ) -> list[str]:
-        """Compute final authorized scopes: caps ∩ perms ∩ allowed − denied."""
+        """Compute final authorized scopes for tool execution.
+
+        Applies the three-layer model for tool execution (ownership not checked):
+          Layer 1 (AgentPermission): user must have access to the agent
+          Layer 2 (AgentTool): agent must have the tool enabled
+          Layer 3 (REBACPolicy): policy must allow the tool
+        """
+        from app.models.tool import Tool, AgentTool
+
+        if not await self.check_user_permission(user_id, agent_id, ""):
+            return []
+
+        # Layer 2: get all enabled tools for this agent via AgentTool → Tool join
         cap_result = await self.db.execute(
-            select(AgentCapability.tool_name).where(
-                AgentCapability.agent_id == agent_id
+            select(Tool.name)
+            .join(AgentTool, AgentTool.tool_id == Tool.id)
+            .where(
+                AgentTool.agent_id == uuid.UUID(agent_id),
+                AgentTool.enabled == True,
             )
         )
         agent_tools = {r[0] for r in cap_result.fetchall()}
-
-        user_result = await self.db.execute(select(User).where(User.id == uuid.UUID(user_id)))
-        user = user_result.scalar_one_or_none()
-        user_tools = set(user.permissions_list if user else [])
 
         pol_result = await self.db.execute(
             select(REBACPolicy).where(
@@ -172,7 +244,10 @@ class REBACEngine:
             policy_allows.update(pol.allowed_tools_list)
             policy_denies.update(pol.denied_tools_list)
 
-        final = (agent_tools & user_tools & policy_allows) - policy_denies
+        if not policy_allows:
+            return sorted(agent_tools - policy_denies)
+
+        final = (agent_tools & policy_allows) - policy_denies
         return sorted(final)
 
     # ─── Admin helpers ───────────────────────────────────────────────────

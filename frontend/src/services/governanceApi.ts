@@ -35,14 +35,6 @@ export interface REBACPolicy {
   created_at: string | null;
 }
 
-export interface AgentCapability {
-  id: string;
-  agent_id: string;
-  tool_name: string;
-  description: string;
-  registered_at: string;
-}
-
 export interface GovernanceAuditLog {
   id: string;
   event_type: string;
@@ -76,7 +68,7 @@ export const governanceApi = {
     ),
 
   approveSpiffe: (agentIdentityId: string) =>
-    request<{ status: string; spiffe_id: string; auto_capabilities: { tool_name: string; display_name: string }[] }>(
+    request<{ status: string; spiffe_id: string }>(
       `/spiffe/approve/${agentIdentityId}`, { method: 'POST' }
     ),
 
@@ -165,16 +157,5 @@ export const governanceApi = {
     request<{ status: string; id: string }>(
       '/governance/policies',
       { method: 'POST', body: JSON.stringify(data) }
-    ),
-
-  registerCapability: (agentId: string, toolName: string, description: string) =>
-    request<{ status: string; agent_id: string; tool_name: string }>(
-      '/governance/capabilities',
-      { method: 'POST', body: JSON.stringify({ agent_id: agentId, tool_name: toolName, description }) }
-    ),
-
-  listCapabilities: (agentId?: string) =>
-    request<AgentCapability[]>(
-      `/governance/capabilities${agentId ? `?agent_id=${agentId}` : ''}`
     ),
 };

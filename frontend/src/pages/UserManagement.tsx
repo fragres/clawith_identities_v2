@@ -24,7 +24,6 @@ interface UserInfo {
     feishu_open_id?: string;
     created_at?: string;
     source?: string;
-    permissions?: string[];
 }
 
 const API_PREFIX = '/api';
@@ -48,13 +47,6 @@ const PERIOD_OPTIONS = [
 
 const PAGE_SIZE = 15;
 
-const FALLBACK_TOOLS = [
-    "read_file", "write_file", "move_file", "delete_file",
-    "send_message_to_agent", "bash", "grep", "read_document",
-    "create_artifact", "send_feishu_message", "send_email",
-    "browser_navigate", "browser_snapshot",
-];
-
 export default function UserManagement() {
     const { t, i18n } = useTranslation();
     const isChinese = i18n.language?.startsWith('zh');
@@ -69,7 +61,6 @@ export default function UserManagement() {
         quota_message_period: 'permanent',
         quota_max_agents: 2,
         quota_agent_ttl_hours: 0,
-        permissions: [] as string[],
     });
     const [saving, setSaving] = useState(false);
     const [toast, setToast] = useState('');
@@ -80,7 +71,6 @@ export default function UserManagement() {
     const [inviteEmails, setInviteEmails] = useState('');
     const [inviting, setInviting] = useState(false);
     const [inviteResult, setInviteResult] = useState<{ invited: number; message: string } | null>(null);
-    const [toolList, setToolList] = useState<string[]>(FALLBACK_TOOLS);
 
 
     // Search, sort & pagination
@@ -102,14 +92,6 @@ export default function UserManagement() {
 
     useEffect(() => { loadUsers(); }, []);
 
-    useEffect(() => {
-        fetchJson<{ items: { name: string }[] }>('/tools')
-            .then(data => {
-                if (data?.items?.length) setToolList(data.items.map((t: { name: string }) => t.name));
-            })
-            .catch(() => {});
-    }, []);
-
     const startEdit = (user: UserInfo) => {
         setEditingUserId(user.id);
         setEditForm({
@@ -117,7 +99,6 @@ export default function UserManagement() {
             quota_message_period: user.quota_message_period,
             quota_max_agents: user.quota_max_agents,
             quota_agent_ttl_hours: user.quota_agent_ttl_hours,
-            permissions: user.permissions || [],
         });
     };
 
@@ -128,10 +109,6 @@ export default function UserManagement() {
             await fetchJson(`/users/${editingUserId}/quota`, {
                 method: 'PATCH',
                 body: JSON.stringify(editForm),
-            });
-            await fetchJson(`/users/${editingUserId}/permissions`, {
-                method: 'PATCH',
-                body: JSON.stringify({ permissions: editForm.permissions }),
             });
             setToast(isChinese ? '已更新' : 'Updated');
             setTimeout(() => setToast(''), 2000);
@@ -296,7 +273,7 @@ export default function UserManagement() {
 
                     {/* Header */}
                     <div style={{
-                        display: 'grid', gridTemplateColumns: '1.4fr 1.4fr 0.8fr 0.7fr 0.7fr 0.8fr 0.8fr 0.8fr 0.6fr 0.6fr 100px',
+                        display: 'grid', gridTemplateColumns: '1.4fr 1.4fr 0.8fr 0.7fr 0.7fr 0.8fr 0.8fr 0.8fr 0.6fr 100px',
                         gap: '10px', padding: '10px 16px', fontSize: '11px', fontWeight: 600,
                         color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.05em',
                     }}>
@@ -316,14 +293,13 @@ export default function UserManagement() {
                         <div>{t('enterprise.users.period', isChinese ? '周期' : 'Period')}</div>
                         <div>{t('enterprise.users.agents', isChinese ? '数字员工' : 'Agents')}</div>
                         <div>{t('enterprise.users.ttl', 'TTL')}</div>
-                        <div>{t('enterprise.users.tools', isChinese ? '权限' : 'Tools')}</div>
                         <div></div>
                     </div>
 
                     {paged.map(user => (
                         <div key={user.id}>
                             <div className="card" style={{
-                                display: 'grid', gridTemplateColumns: '1.4fr 1.4fr 0.8fr 0.7fr 0.7fr 0.8fr 0.8fr 0.8fr 0.6fr 0.6fr 100px',
+                                display: 'grid', gridTemplateColumns: '1.4fr 1.4fr 0.8fr 0.7fr 0.7fr 0.8fr 0.8fr 0.8fr 0.6fr 100px',
                                 gap: '10px', alignItems: 'center', padding: '12px 16px',
                             }}>
                                 <div>
@@ -386,11 +362,6 @@ export default function UserManagement() {
                                 </div>
                                 <div style={{ fontSize: '12px' }}>
                                     {user.quota_agent_ttl_hours > 0 ? `${user.quota_agent_ttl_hours}h` : t('enterprise.quotas.permanent', 'Permanent')}
-                                </div>
-                                <div style={{ fontSize: '12px' }}>
-                                    {user.permissions?.length
-                                        ? <span style={{ color: 'var(--success)', fontWeight: 500 }}>{user.permissions.length}</span>
-                                        : <span style={{ color: 'var(--text-tertiary)' }}>—</span>}
                                 </div>
                                 <div>
                                     <button
@@ -461,28 +432,11 @@ export default function UserManagement() {
                                                 {t('enterprise.quotas.agentAutoExpiry')}
                                             </div>
                                         </div>
-                                        <div className="form-group" style={{ gridColumn: 'span 4' }}>
-                                            <label className="form-label" style={{ fontSize: '11px' }}>
-                                                {t('enterprise.users.toolPermissions', isChinese ? '工具权限' : 'Tool Permissions')}
-                                            </label>
-                                            <select
-                                                multiple
-                                                className="form-input"
-                                                style={{ minHeight: '80px', fontSize: '12px' }}
-                                                value={editForm.permissions}
-                                                onChange={e => {
-                                                    const selected = Array.from(e.target.selectedOptions).map(o => o.value);
-                                                    setEditForm({ ...editForm, permissions: selected });
-                                                }}
-                                            >
-                                                {toolList.map(tool => (
-                                                    <option key={tool} value={tool}>{tool}</option>
-                                                ))}
-                                            </select>
-                                            <div style={{ fontSize: '11px', color: 'var(--text-tertiary)', marginTop: '4px' }}>
+                                        <div style={{ gridColumn: 'span 4', padding: '8px 0' }}>
+                                            <div style={{ fontSize: '12px', color: 'var(--text-tertiary)', fontStyle: 'italic' }}>
                                                 {isChinese
-                                                    ? '按住 Ctrl/Cmd 多选。空=无工具权限（除非 REBAC 策略另有配置）。'
-                                                    : 'Hold Ctrl/Cmd to multi-select. Empty = no tool access unless overridden by REBAC policy.'}
+                                                    ? '用户对 Agent 的访问权限请在 Agent 详情页 → 访问权限 Tab 中配置。'
+                                                    : 'User access to Agents is configured via the Agent detail page → Access Permissions tab.'}
                                             </div>
                                         </div>
                                     </div>

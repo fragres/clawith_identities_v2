@@ -402,7 +402,11 @@ async def update_agent_tools(
         else:
             db.add(AgentTool(agent_id=agent_id, tool_id=tool_id, enabled=u.enabled))
     await db.commit()
-    return {"ok": True}
+
+    from app.services.capability_sync import sync_capabilities_from_tools
+    sync_result = await sync_capabilities_from_tools(db, str(agent_id))
+
+    return {"ok": True, "capability_sync": sync_result}
 
 
 # ─── MCP Server Testing ────────────────────────────────────

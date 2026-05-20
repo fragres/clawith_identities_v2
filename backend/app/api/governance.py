@@ -2,7 +2,7 @@
 
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy import select
 
 from app.core.security import get_current_user
@@ -11,7 +11,6 @@ from app.database import get_db
 from app.models.user import User
 from app.models.governance import (
     GovernanceAuditLog,
-    AgentCapability,
     REBACPolicy,
 )
 
@@ -20,12 +19,6 @@ router = APIRouter(prefix="/governance", tags=["governance"])
 
 
 # ─── Request Models ────────────────────────────────────────────────────────
-
-class CapabilityRegisterRequest(BaseModel):
-    agent_id: str
-    tool_name: str
-    description: str = ""
-
 
 class PolicyCreateRequest(BaseModel):
     name: str
@@ -173,63 +166,3 @@ async def create_policy(
     db.add(policy)
     await db.commit()
     return {"status": "ok", "id": policy.id}
-
-
-@router.post("/capabilities")
-async def register_capability(
-    req: CapabilityRegisterRequest,
-    current_user: User = Depends(get_current_user),
-    db=Depends(get_db),
-):
-    """Register an agent tool capability (REBAC 1st factor)."""
-    rebac = REBACEngine(db)
-    if not await rebac.can_manage_agent(str(current_user.id), req.agent_id):
-        raise HTTPException(403, "无权限管理此 Agent")
-
-    existing = (
-        (await db.execute(
-            select(AgentCapability).where(
-                AgentCapability.agent_id == req.agent_id,
-                AgentCapability.tool_name == req.tool_name,
-            )
-        ))
-    ).scalar_one_or_none()
-
-    if existing:
-        existing.description = req.description
-    else:
-        db.add(AgentCapability(
-            id=f"CAP-{uuid.uuid4().hex[:8]}",
-            agent_id=req.agent_id,
-            tool_name=req.tool_name,
-            description=req.description,
-        ))
-    await db.commit()
-    return {"status": "ok", "agent_id": req.agent_id, "tool_name": req.tool_name}
-
-
-@router.get("/capabilities")
-async def list_capabilities(
-    agent_id: str | None = None,
-    current_user: User = Depends(get_current_user),
-    db=Depends(get_db),
-):
-    """List agent capabilities, optionally filtered by agent."""
-    rebac = REBACEngine(db)
-    if not await rebac.is_admin(str(current_user.id)):
-        raise HTTPException(403, "需要管理员权限")
-
-    query = select(AgentCapability)
-    if agent_id:
-        query = query.where(AgentCapability.agent_id == agent_id)
-    caps = ((await db.execute(query))).scalars().all()
-    return [
-        {
-            "id": c.id,
-            "agent_id": c.agent_id,
-            "tool_name": c.tool_name,
-            "description": c.description,
-            "registered_at": c.registered_at.isoformat() if c.registered_at else None,
-        }
-        for c in caps
-    ]

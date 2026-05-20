@@ -156,7 +156,7 @@ function CheckboxGroup({ label, options, selected, onChange }: {
 // ─── Tab: Agent Identity ─────────────────────────────────────────────────────
 
 type AgentIdentityTabProps = {
-  onAfterApprove?: (agentId: string, autoCapabilities: { tool_name: string; display_name: string }[]) => void;
+  onAfterApprove?: (agentId: string) => void;
 };
 
 function AgentIdentityTab({ onAfterApprove }: AgentIdentityTabProps) {
@@ -211,23 +211,10 @@ function AgentIdentityTab({ onAfterApprove }: AgentIdentityTabProps) {
     const ok = await dialog.confirm(`审核通过 Agent ${ident.agent_id} 的 SPIFFE 身份？`, { title: '确认激活', confirmLabel: '激活' });
     if (!ok) return;
     try {
-      const result = await governanceApi.approveSpiffe(ident.id);
-      const caps = result.auto_capabilities || [];
-      if (caps.length > 0) {
-        toast.success(`Agent 身份已激活，已自动注册 ${caps.length} 个工具能力`);
-        dialog.alert(
-          `已自动注册以下工具能力（可在"工具能力"Tab 调整）：\n\n${caps.map((c: any) => `• ${c.display_name || c.tool_name}`).join('\n')}\n\n如需调整，请切换到"工具能力"Tab 进行修改。`,
-          { title: '审核通过 + 工具能力自动注册' }
-        );
-      } else {
-        toast.success('Agent 身份已激活');
-        dialog.alert(
-          `Agent 身份已激活，但该 Agent 未绑定任何工具（AgentTool 表为空）。\n\n请切换到"工具能力"Tab 为其手动注册工具能力，否则 REBAC Factor 1 将拒绝所有工具调用。`,
-          { title: '审核通过 — 请补充工具能力' }
-        );
-      }
+      await governanceApi.approveSpiffe(ident.id);
+      toast.success('Agent 身份已激活');
       refetch();
-      onAfterApprove?.(ident.agent_id, caps);
+      onAfterApprove?.(ident.agent_id);
     } catch (e: any) {
       toast.error(e.message || '操作失败');
     }
@@ -342,17 +329,9 @@ function AgentIdentityTab({ onAfterApprove }: AgentIdentityTabProps) {
 // ─── Tab: Agent Capabilities ─────────────────────────────────────────────────
 
 function AgentCapabilitiesTab() {
-  const toast = useToast();
-  const qc = useQueryClient();
-
   const { data: identities = [] } = useQuery({
     queryKey: ['governance', 'agent-identities'],
     queryFn: () => governanceApi.listAgentIdentities(),
-  });
-
-  const { data: capabilities = [], isLoading, refetch } = useQuery({
-    queryKey: ['governance', 'capabilities'],
-    queryFn: () => governanceApi.listCapabilities(),
   });
 
   const { data: agents = [] } = useQuery({
@@ -362,112 +341,74 @@ function AgentCapabilitiesTab() {
       const res = await fetch('/api/agents/', { headers: token ? { Authorization: `Bearer ${token}` } : {} });
       return res.ok ? res.json() : [];
     },
+    staleTime: 30_000,
   });
 
-  const [formOpen, setFormOpen] = useState(false);
-  const [formAgentId, setFormAgentId] = useState('');
-  const [formTool, setFormTool] = useState('');
-  { /* tool 输入状态在 formTool 中 */ }
-  const [formDesc, setFormDesc] = useState('');
-  const [saving, setSaving] = useState(false);
-
-  const openForm = () => { setFormAgentId(''); setFormTool(''); setFormDesc(''); setFormOpen(true); };
-
-  const handleSave = async () => {
-    if (!formAgentId) { toast.error('请选择 Agent'); return; }
-    if (!formTool.trim()) { toast.error('请输入工具名称'); return; }
-    setSaving(true);
-    try {
-      await governanceApi.registerCapability(formAgentId, formTool.trim(), formDesc);
-      toast.success(`能力注册成功: ${formTool}`);
-      setFormOpen(false);
-      refetch();
-    } catch (e: any) {
-      toast.error(e.message || '注册失败');
-    }
-    setSaving(false);
-  };
-
-  const activeIdentities = (identities as any[]).filter(i => i.status === 'active');
+  // For each agent with an identity, show their enabled tools from AgentTool
+  const agentsWithIdentities = (agents as any[]).filter(
+    (a: any) => identities.find((i: any) => i.agent_id === a.id)
+  );
 
   return (
     <div>
       <SectionHeader
-        title="Agent 工具能力注册"
-        subtitle="REBAC 1/5：声明 Agent 有权调用的 MCP 工具（has_capability 关系）"
-        action={
-          <button className="btn btn-primary" onClick={openForm} style={{ padding: '5px 14px', fontSize: '12px' }}>
-            注册能力
-          </button>
-        }
+        title="Agent 工具能力"
+        subtitle="Agent 从模板创建时自动绑定 MCP 工具，REBAC Layer 2 直接读取 AgentTool.enabled。"
       />
 
-      {isLoading ? (
-        <div style={{ color: 'var(--text-tertiary)', padding: '20px', textAlign: 'center', fontSize: '13px' }}>加载中...</div>
-      ) : capabilities.length === 0 ? (
-        <EmptyState message="暂无注册的工具能力。请先注册 Agent 身份，然后为其分配工具能力。" />
+      {agentsWithIdentities.length === 0 ? (
+        <EmptyState message="暂无已注册身份的 Agent。完成 Agent SPIFFE 注册后，此处将展示其工具能力。" />
       ) : (
-        <div style={{ overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px', minWidth: '600px' }}>
-            <thead>
-              <tr style={{ borderBottom: '1px solid var(--border-subtle)' }}>
-                {['Agent', '工具名称', '描述', '注册时间'].map(h => (
-                  <th key={h} style={{ textAlign: 'left', padding: '8px 12px', color: 'var(--text-tertiary)', fontWeight: 500, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {(capabilities as any[]).map(cap => {
-                const agent = (agents as any[]).find((a: any) => a.id === cap.agent_id);
-                return (
-                  <tr key={cap.id} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
-                    <td style={{ padding: '10px 12px', fontSize: '12px' }}>{agent?.name || cap.agent_id}</td>
-                    <td style={{ padding: '10px 12px' }}>
-                      <TagChip label={cap.tool_name} color="#3b82f6" />
-                    </td>
-                    <td style={{ padding: '10px 12px', fontSize: '12px', color: 'var(--text-tertiary)' }}>{cap.description || '-'}</td>
-                    <td style={{ padding: '10px 12px', fontSize: '12px', color: 'var(--text-tertiary)' }}>
-                      {cap.registered_at ? new Date(cap.registered_at).toLocaleString('zh-CN') : '-'}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          {agentsWithIdentities.map((agent: any) => (
+            <AgentToolCard key={agent.id} agent={agent} />
+          ))}
         </div>
       )}
+    </div>
+  );
+}
 
-      <Modal open={formOpen} onClose={() => setFormOpen(false)} title="注册 Agent 工具能力">
-        <p style={{ fontSize: '12px', color: 'var(--text-tertiary)', marginBottom: '16px' }}>
-          为已激活的 Agent 声明其有权调用的 MCP 工具。能力是 REBAC 决策的第一层验证。
-        </p>
-        <Select
-          label="选择 Agent"
-          value={formAgentId}
-          onChange={setFormAgentId}
-          options={[
-            { value: '', label: '-- 选择已激活 Agent --' },
-            ...activeIdentities.map((i: any) => ({ value: i.agent_id, label: `${i.agent_id} (${i.spiffe_id})` })),
-          ]}
-        />
-        <Select
-          label="工具名称（常用工具）"
-          value={formTool}
-          onChange={setFormTool}
-          options={[
-            { value: '', label: '-- 选择或输入 --' },
-            ...COMMON_TOOLS.map(t => ({ value: t, label: t })),
-          ]}
-        />
-        <Input label="或输入自定义工具名" value={formTool} onChange={setFormTool} placeholder="read_custom_api" />
-        <Input label="描述（可选）" value={formDesc} onChange={setFormDesc} placeholder="描述此工具的用途" />
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' }}>
-          <button className="btn btn-ghost" onClick={() => setFormOpen(false)} style={{ fontSize: '12px' }}>取消</button>
-          <button className="btn btn-primary" onClick={handleSave} disabled={saving} style={{ fontSize: '12px' }}>
-            {saving ? '保存中...' : '保存'}
-          </button>
+function AgentToolCard({ agent }: { agent: any }) {
+  const { data: tools = [], isLoading } = useQuery({
+    queryKey: ['tools', 'agents', agent.id],
+    queryFn: async () => {
+      const token = localStorage.getItem('token');
+      const res = await fetch(`/api/tools/agents/${agent.id}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      return res.ok ? res.json() : [];
+    },
+    enabled: !!agent.id,
+    staleTime: 15_000,
+  });
+
+  const enabledTools = (tools as any[]).filter((t: any) => t.enabled);
+  const disabledTools = (tools as any[]).filter((t: any) => !t.enabled && t.is_default);
+
+  return (
+    <div style={{
+      padding: '16px', borderRadius: '8px', border: '1px solid var(--border-subtle)',
+      background: 'var(--bg-secondary)',
+    }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
+        <span style={{ fontWeight: 600, fontSize: '14px' }}>{agent.name || agent.id}</span>
+        <span style={{ fontSize: '11px', color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)' }}>{agent.id}</span>
+        <span style={{ marginLeft: 'auto', fontSize: '11px', color: 'var(--text-tertiary)' }}>
+          {isLoading ? '加载中...' : `${enabledTools.length} 个已启用 / ${(tools as any[]).length} 个总工具`}
+        </span>
+      </div>
+      {isLoading ? (
+        <div style={{ fontSize: '12px', color: 'var(--text-tertiary)' }}>加载工具...</div>
+      ) : enabledTools.length === 0 ? (
+        <div style={{ fontSize: '12px', color: 'var(--text-tertiary)', fontStyle: 'italic' }}>
+          此 Agent 未启用任何工具，请在 Agent 详情页 → MCP 工具配置中启用。
         </div>
-      </Modal>
+      ) : (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+          {enabledTools.map((t: any) => (
+            <TagChip key={t.id} label={`${t.icon || '🔧'} ${t.display_name || t.name}`} color="#22c55e" />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
